@@ -15,6 +15,8 @@ use rustix::io::Errno;
 use crate::cli::Options;
 use crate::progress::{CHECKING, ProgressBarExt};
 
+pub mod artifacts;
+
 const INCREMENTAL: &str = "incremental";
 const HOST: &str = "host";
 const WORKING: &str = "working";
@@ -69,8 +71,8 @@ struct SessionEstimate {
 }
 
 /// Eligibility of the lock file at the time of the operation.
-enum SessionLock {
-    Held { _file: File },
+enum CacheLock {
+    Held(File),
 
     Missing,
 
@@ -79,8 +81,8 @@ enum SessionLock {
     Unknown,
 }
 
-/// File bytes, filesystem entries, and most recent modification time in a session.
-struct SessionStats {
+/// File bytes, filesystem entries, and most recent modification time in a directory tree.
+struct TreeStats {
     bytes: u64,
     entries: u64,
     modified: SystemTime,
@@ -269,22 +271,22 @@ impl Session {
         if !is_old(self.modified, now, options) {
             return SessionEstimate::default();
         }
-        let Ok(_lock @ (SessionLock::Held { .. } | SessionLock::Missing)) =
-            SessionLock::try_acquire(&self.lock_path)
+        let Ok(_lock @ (CacheLock::Held(_) | CacheLock::Missing)) =
+            CacheLock::try_acquire(&self.lock_path)
         else {
             return SessionEstimate::default();
         };
         // Sizing is advisory. Processing rechecks the session and reports current I/O errors.
-        SessionStats::read(&self.path).ok().flatten().map_or_else(
-            SessionEstimate::default,
-            |stats| {
+        TreeStats::read(&self.path)
+            .ok()
+            .flatten()
+            .map_or_else(SessionEstimate::default, |stats| {
                 let removing = is_old(stats.modified, now, options);
                 SessionEstimate {
                     work: stats.work(removing),
                     bytes: if removing { stats.bytes } else { 0 },
                 }
-            },
-        )
+            })
     }
 
     /// Checks the age, removes the session under its lock, and returns the work performed.
@@ -298,16 +300,16 @@ impl Session {
         if !is_old(self.modified, now, options) {
             return Ok(0);
         }
-        let lock = SessionLock::try_acquire(&self.lock_path)?;
+        let lock = CacheLock::try_acquire(&self.lock_path)?;
         match lock {
-            SessionLock::Busy => {
+            CacheLock::Busy => {
                 report.busy += 1;
                 return Ok(0);
             }
-            SessionLock::Unknown => return Ok(0),
+            CacheLock::Unknown => return Ok(0),
             _ => {}
         }
-        let Some(stats) = SessionStats::read(&self.path)? else {
+        let Some(stats) = TreeStats::read(&self.path)? else {
             return Ok(0);
         };
         if !is_old(stats.modified, now, options) {
@@ -322,7 +324,7 @@ impl Session {
             if removed.is_none() {
                 return Ok(stats.work(false));
             }
-            if let SessionLock::Held { .. } = &lock {
+            if let CacheLock::Held(_) = &lock {
                 optional(at(&self.lock_path, fs::remove_file(&self.lock_path)))?;
             }
         }
@@ -340,13 +342,12 @@ impl Session {
     }
 }
 
-impl SessionLock {
-    /// Tries both rustc lock styles on Unix for compatibility with older toolchains.
+impl CacheLock {
+    /// Tries both lock styles on Unix for compatibility with older toolchains.
     fn try_acquire(path: &Path) -> io::Result<Self> {
         match metadata(path)? {
             Some(info) if info.is_file() => {}
             Some(_) => return Ok(Self::Unknown),
-            // rustc creates and locks this file before creating the session directory.
             None => return Ok(Self::Missing),
         }
         let Some(file) = optional(at(
@@ -368,11 +369,11 @@ impl SessionLock {
             Err(Errno::ACCESS | Errno::AGAIN) => return Ok(Self::Busy),
             Err(error) => return at(path, Err(error.into())),
         }
-        Ok(Self::Held { _file: file })
+        Ok(Self::Held(file))
     }
 }
 
-impl SessionStats {
+impl TreeStats {
     /// Weights filesystem entries and, for removals, logical file size.
     const fn work(&self, removing: bool) -> u64 {
         let size_work = if removing {
@@ -385,7 +386,7 @@ impl SessionStats {
             .saturating_add(size_work)
     }
 
-    /// Inspects a complete session without following symlinks or accepting special files.
+    /// Inspects a complete directory tree without following symlinks or accepting special files.
     fn read(path: &Path) -> io::Result<Option<Self>> {
         let Some(root) = metadata(path)?.filter(Metadata::is_dir) else {
             return Ok(None);

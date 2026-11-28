@@ -23,14 +23,15 @@ fn main() -> ExitCode {
     }
 }
 
-/// Finds the selected cache and reports the effect of pruning it.
+/// Finds the selected output directories and reports the effect of pruning them.
 fn run(options: &Options) -> Result<()> {
-    let root = cargo::build_dir(options)?;
+    let dirs = cargo::output_dirs(options)?;
+    let now = SystemTime::now();
     let (display, work_progress, process_style) = progress::new()?;
     let report = cache::prune(
-        &root,
+        &dirs.build,
         options,
-        SystemTime::now(),
+        now,
         &display,
         process_style,
         &work_progress,
@@ -49,6 +50,14 @@ fn run(options: &Options) -> Result<()> {
     );
     if report.busy > 0 {
         println!("Skipped {} locked session(s)", report.busy);
+    }
+    if options.artifacts {
+        let artifacts = cache::artifacts::prune(&dirs, options, now, action)?;
+        let size = ByteSize::b(artifacts.bytes);
+        println!("{action} {} build artifact(s) ({size})", artifacts.count);
+        if artifacts.busy > 0 {
+            println!("Skipped {} locked Cargo profile(s)", artifacts.busy);
+        }
     }
     Ok(())
 }

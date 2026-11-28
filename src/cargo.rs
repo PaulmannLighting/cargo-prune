@@ -1,4 +1,4 @@
-//! Resolve Cargo's build directory without resolving or downloading dependencies.
+//! Resolve Cargo's output directories without resolving or downloading dependencies.
 
 use std::env;
 use std::path::PathBuf;
@@ -9,10 +9,19 @@ use serde_json::Value;
 use crate::Result;
 use crate::cli::Options;
 
-/// Uses an explicit override or reads the intermediate build path from Cargo metadata.
-pub fn build_dir(options: &Options) -> Result<PathBuf> {
+/// Cargo's intermediate build directory and final artifact directory.
+pub struct OutputDirs {
+    pub(crate) build: PathBuf,
+    pub(crate) target: PathBuf,
+}
+
+/// Uses an explicit override or reads the output paths from Cargo metadata.
+pub fn output_dirs(options: &Options) -> Result<OutputDirs> {
     if let Some(path) = &options.build_dir {
-        return Ok(path.clone());
+        return Ok(OutputDirs {
+            build: path.clone(),
+            target: path.clone(),
+        });
     }
 
     let mut cargo = Command::new(env::var_os("CARGO").unwrap_or_else(|| "cargo".into()));
@@ -41,11 +50,15 @@ pub fn build_dir(options: &Options) -> Result<PathBuf> {
 
     let metadata: Value = serde_json::from_slice(&output.stdout)
         .map_err(|error| format!("could not parse Cargo metadata: {error}"))?;
-    let path = metadata["build_directory"]
+    let target = metadata["target_directory"].as_str().map(PathBuf::from);
+    let build = metadata["build_directory"]
         .as_str()
-        .or_else(|| metadata["target_directory"].as_str())
         .map(PathBuf::from)
+        .or_else(|| target.clone())
         .filter(|path| path.is_absolute())
         .ok_or("Cargo metadata did not report an absolute build directory")?;
-    Ok(path)
+    let target = target
+        .filter(|path| path.is_absolute())
+        .unwrap_or_else(|| build.clone());
+    Ok(OutputDirs { build, target })
 }

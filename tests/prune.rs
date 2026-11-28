@@ -4,9 +4,9 @@ use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 use std::process::{self, Command};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::Duration;
 #[cfg(unix)]
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::SystemTime;
+use std::time::{Duration, UNIX_EPOCH};
 use std::{env, iter};
 
 // These dependencies are used by the binary exercised by this test target.
@@ -21,6 +21,7 @@ const OLD: &str = "s-0000000001-0000000-0000000000000000000000000";
 const NEW: &str = "s-0000000002-0000000-0000000000000000000000000";
 const WORKING: &str = "s-0000000003-0000000-working";
 const WORKING_LOCK: &str = "s-0000000003-0000000.lock";
+const OLD_ARTIFACT_TIME: Duration = Duration::from_secs(864_000_000);
 #[cfg(unix)]
 const SESSION_AGE: Duration = Duration::from_secs(6_000);
 
@@ -110,6 +111,117 @@ fn dry_run_and_retention_respect_target_and_profile() {
     );
     fixture.prune(&["--older-than", "0", "--target=wasm32-wasip1"]);
     assert!(!cross.exists() && newest.exists());
+}
+
+#[test]
+fn artifact_pruning_respects_age_preview_and_profile_filters() {
+    let fixture = Fixture::new();
+    let session = fixture.session("debug", OLD);
+    let old_artifacts = [
+        fixture.0.join("debug/example"),
+        fixture.0.join("debug/deps/libexample.rlib"),
+    ];
+    let preserved = [
+        fixture.0.join("debug/examples/recent"),
+        fixture.0.join("debug/.fingerprint/example/lib-example"),
+        fixture.0.join("release/example"),
+        fixture.0.join("wasm32-wasip1/debug/example.wasm"),
+        fixture.0.join("doc/debug/index.html"),
+    ];
+    for path in old_artifacts.iter().chain(&preserved) {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, b"artifact").unwrap();
+    }
+    for path in old_artifacts.iter().chain(&preserved[1..]) {
+        File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(UNIX_EPOCH + OLD_ARTIFACT_TIME)
+            .unwrap();
+    }
+
+    fixture.prune(&["--older-than=1d"]);
+    assert!(old_artifacts.iter().all(|path| path.is_file()));
+    let args = [
+        "--artifacts",
+        "--older-than=1d",
+        "--profile=dev",
+        "--target=host",
+    ];
+    let preview = fixture.prune(&[&args[..], &["--dry-run"]].concat());
+    assert!(preview.contains("Would remove 2 build artifact(s) (16 B)"));
+    assert!(old_artifacts.iter().all(|path| path.is_file()));
+    assert!(fixture.prune(&args).contains("Removed 2 build artifact(s)"));
+    assert!(old_artifacts.iter().all(|path| !path.exists()));
+    assert!(preserved.iter().all(|path| path.is_file()) && session.is_dir());
+    assert!(
+        fixture
+            .prune(&["--artifacts", "--older-than=1d", "--target=wasm32-wasip1"])
+            .contains("Removed 1 build artifact(s)")
+    );
+    assert!(!preserved[3].exists());
+}
+
+#[test]
+fn artifact_pruning_skips_locked_profiles() {
+    let fixture = Fixture::new();
+    let profile = fixture.0.join("debug");
+    fs::create_dir(&profile).unwrap();
+    let binary = profile.join("example");
+    fs::write(&binary, b"artifact").unwrap();
+    let args = ["--artifacts", "--older-than=0"];
+    for name in [".cargo-lock", ".cargo-build-lock", ".cargo-artifact-lock"] {
+        let lock = File::create(profile.join(name)).unwrap();
+        lock.try_lock().unwrap();
+        assert!(
+            fixture
+                .prune(&args)
+                .contains("Skipped 1 locked Cargo profile(s)")
+        );
+        assert!(binary.is_file());
+    }
+    assert!(fixture.prune(&args).contains("Removed 1 build artifact(s)"));
+    assert!(!binary.exists() && profile.join(".cargo-lock").is_file());
+}
+
+#[cfg(unix)]
+#[test]
+fn artifact_pruning_preserves_recent_bundles_and_symlinks() {
+    use std::os::unix::fs::symlink;
+
+    let fixture = Fixture::new();
+    let old = fixture.0.join("debug/build/example-1234567890abcdef");
+    let recent = fixture.0.join("debug/build/example-abcdef1234567890");
+    for bundle in [&old, &recent] {
+        fs::create_dir_all(bundle).unwrap();
+        fs::write(bundle.join("output"), b"build script output").unwrap();
+        File::open(bundle)
+            .unwrap()
+            .set_modified(UNIX_EPOCH)
+            .unwrap();
+    }
+    File::open(old.join("output"))
+        .unwrap()
+        .set_modified(UNIX_EPOCH)
+        .unwrap();
+
+    let external = Fixture::new();
+    let external_file = external.0.join("external");
+    fs::write(&external_file, b"outside the build directory").unwrap();
+    let linked_deps = fixture.0.join("debug/deps");
+    let linked_artifact = fixture.0.join("debug/linked");
+    symlink(&external.0, &linked_deps).unwrap();
+    symlink(&external_file, &linked_artifact).unwrap();
+
+    assert!(
+        fixture
+            .prune(&["--artifacts", "--older-than=1d"])
+            .contains("Removed 1 build artifact(s)")
+    );
+    assert!(!old.exists() && recent.join("output").is_file());
+    fixture.prune(&["--artifacts", "--older-than=0"]);
+    assert!(external_file.is_file() && linked_deps.is_symlink() && linked_artifact.is_symlink());
 }
 
 #[test]
@@ -271,7 +383,20 @@ fn cargo_subcommand_resolves_a_real_build_directory() {
         "[package]\nname = 'example'\nversion = '0.1.0'\nedition = '2024'\n",
     )
     .unwrap();
-    fs::write(fixture.0.join("src/main.rs"), "fn main() {}\n").unwrap();
+    fs::write(
+        fixture.0.join("src/main.rs"),
+        "include!(concat!(env!(\"OUT_DIR\"), \"/generated.rs\")); fn main() {}\n",
+    )
+    .unwrap();
+    fs::write(
+        fixture.0.join("build.rs"),
+        r#"fn main() {
+            println!("cargo:rerun-if-changed=build.rs");
+            let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+            std::fs::write(out.join("generated.rs"), "").unwrap();
+        }"#,
+    )
+    .unwrap();
     let bin_dir = Path::new(env!("CARGO_BIN_EXE_cargo-prune"))
         .parent()
         .unwrap();
@@ -303,23 +428,20 @@ fn cargo_subcommand_resolves_a_real_build_directory() {
     ];
     assert!(
         run(cargo().args(prune_args).arg("--dry-run"))
-            .contains("Would remove 1 incremental session(s)")
+            .contains("Would remove 2 incremental session(s)")
     );
-    assert!(run(cargo().args(prune_args)).contains("Removed 1 incremental session(s)"));
+    assert!(run(cargo().args(prune_args)).contains("Removed 2 incremental session(s)"));
     assert!(run(cargo().args(prune_args)).contains("Removed 0 incremental session(s)"));
-    let executable = format!("example{}", env::consts::EXE_SUFFIX);
-    assert!(
-        fixture
-            .0
-            .join("final artifacts/debug")
-            .join(executable)
-            .is_file()
-    );
+    let executable = fixture
+        .0
+        .join("final artifacts/debug")
+        .join(format!("example{}", env::consts::EXE_SUFFIX));
+    assert!(executable.is_file());
 
     // A change to the source forces rustc to recreate a pruned cache.
     fs::write(
         fixture.0.join("src/main.rs"),
-        "fn main() { println!(\"rebuilt\"); }\n",
+        "include!(concat!(env!(\"OUT_DIR\"), \"/generated.rs\")); fn main() { println!(\"rebuilt\"); }\n",
     )
     .unwrap();
     run(cargo().args(["build", "--offline"]));
@@ -327,6 +449,15 @@ fn cargo_subcommand_resolves_a_real_build_directory() {
         run(cargo().args(prune_args).arg("--dry-run"))
             .contains("Would remove 1 incremental session(s)")
     );
+
+    let preview = run(cargo().args(prune_args).args(["--artifacts", "--dry-run"]));
+    assert!(preview.contains(&format!("Would remove {} (", executable.display())));
+    assert!(preview.contains("intermediate cache"));
+    assert!(executable.is_file());
+    run(cargo().args(prune_args).arg("--artifacts"));
+    assert!(!executable.exists());
+    run(cargo().args(["build", "--offline"]));
+    assert!(executable.is_file());
 }
 
 #[test]

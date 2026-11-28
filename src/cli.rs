@@ -28,6 +28,10 @@ pub struct Options {
     #[arg(long = "older-than", value_name = "DURATION", default_value = DEFAULT_AGE, value_parser = age)]
     pub(crate) age: Duration,
 
+    /// Also remove build artifacts that meet the age threshold.
+    #[arg(long)]
+    pub(crate) artifacts: bool,
+
     /// Keep this many newest completed sessions per crate.
     #[arg(long, value_name = "COUNT", default_value_t = DEFAULT_KEEP_LAST)]
     pub(crate) keep_last: usize,
@@ -48,7 +52,7 @@ pub struct Options {
     #[arg(long, value_name = "PATH", visible_alias = "target-dir")]
     pub(crate) build_dir: Option<PathBuf>,
 
-    /// List each removed session.
+    /// List each removed session and artifact.
     #[arg(short, long)]
     pub(crate) verbose: bool,
 }
