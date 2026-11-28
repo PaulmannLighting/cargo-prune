@@ -5,6 +5,7 @@ use std::time::SystemTime;
 
 use bytesize::ByteSize;
 use cli::Options;
+use progress::Progress;
 
 mod cache;
 mod cargo;
@@ -26,23 +27,11 @@ fn main() -> ExitCode {
 /// Finds the selected output directories and reports the effect of pruning them.
 fn run(options: &Options) -> Result<()> {
     let dirs = cargo::output_dirs(options)?;
-    let now = SystemTime::now();
-    let (display, work_progress, process_style) = progress::new()?;
-    let report = cache::prune(
-        &dirs.build,
-        options,
-        now,
-        &display,
-        process_style,
-        &work_progress,
-    );
-    display.finish_and_clear();
+    let mut progress = Progress::new(options.dry_run, options.artifacts)?;
+    let report = cache::prune(&dirs, options, SystemTime::now(), &mut progress);
+    progress.finish();
     let report = report?;
-    let action = if options.dry_run {
-        "Would remove"
-    } else {
-        "Removed"
-    };
+    let action = options.action();
     let size = ByteSize::b(report.bytes);
     println!(
         "{action} {} incremental session(s) ({size} of cache files)",
@@ -52,7 +41,7 @@ fn run(options: &Options) -> Result<()> {
         println!("Skipped {} locked session(s)", report.busy);
     }
     if options.artifacts {
-        let artifacts = cache::artifacts::prune(&dirs, options, now, action)?;
+        let artifacts = report.artifacts;
         let size = ByteSize::b(artifacts.bytes);
         println!("{action} {} build artifact(s) ({size})", artifacts.count);
         if artifacts.busy > 0 {

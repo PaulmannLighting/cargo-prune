@@ -5,15 +5,14 @@ use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-use bytesize::ByteSize;
-use indicatif::{ProgressBar, ProgressStyle};
 #[cfg(unix)]
 use rustix::fs::{FlockOperation, fcntl_lock};
 #[cfg(unix)]
 use rustix::io::Errno;
 
+use crate::cargo::OutputDirs;
 use crate::cli::Options;
-use crate::progress::{CHECKING, ProgressBarExt};
+use crate::progress::{Estimate, Progress};
 
 pub mod artifacts;
 
@@ -24,7 +23,7 @@ const CRATE_HASH_LEN: usize = 13;
 const TIMESTAMP_LEN: usize = 10;
 const NONCE_LEN: usize = 7;
 const SESSION_HASH_LEN: usize = 25;
-const BASE_SESSION_WORK: u64 = 1;
+const BASE_ITEM_WORK: u64 = 1;
 const BYTES_PER_WORK_UNIT: u64 = 1024 * 1024;
 
 /// Counters for the current prune operation.
@@ -33,19 +32,7 @@ pub struct Report {
     pub(crate) sessions: usize,
     pub(crate) bytes: u64,
     pub(crate) busy: usize,
-}
-
-impl Report {
-    /// Formats the running session count and cache size for the progress bar.
-    fn progress_message(&self, dry_run: bool, remaining_bytes: u64) -> String {
-        let size = ByteSize::b(self.bytes);
-        if dry_run {
-            format!("{} eligible ({size})", self.sessions)
-        } else {
-            let total = ByteSize::b(self.bytes.saturating_add(remaining_bytes));
-            format!("{} removed ({size}/{total})", self.sessions)
-        }
-    }
+    pub(crate) artifacts: artifacts::Report,
 }
 
 /// A recognized rustc session and the lock shared by its working and completed names.
@@ -60,14 +47,14 @@ struct Session {
 struct PlannedSession {
     session: Session,
     retained: bool,
-    estimate: SessionEstimate,
+    estimate: Estimate,
 }
 
-/// Estimated processing work and logical cache bytes expected to be removed.
+/// Work performed and the logical size of an eligible removal, if any.
 #[derive(Default)]
-struct SessionEstimate {
+struct Outcome {
     work: u64,
-    bytes: u64,
+    bytes: Option<u64>,
 }
 
 /// Eligibility of the lock file at the time of the operation.
@@ -88,22 +75,57 @@ struct TreeStats {
     modified: SystemTime,
 }
 
-/// Discovers the selected sessions, then tracks completed sessions and estimated work.
+/// Plans all requested removals before processing them with one progress display.
 pub fn prune(
+    dirs: &OutputDirs,
+    options: &Options,
+    now: SystemTime,
+    progress: &mut Progress,
+) -> io::Result<Report> {
+    let estimate_sizes = progress.start_scan();
+    let sessions = plan_sessions(&dirs.build, options, now, estimate_sizes)?;
+    let artifacts = if options.artifacts {
+        artifacts::Plan::scan(dirs, options, now, estimate_sizes)?
+    } else {
+        artifacts::Plan::default()
+    };
+    progress.start_processing(
+        sessions.len().saturating_add(artifacts.len()),
+        sessions
+            .iter()
+            .map(|item| item.estimate)
+            .chain(artifacts.estimates()),
+    );
+
+    let mut report = Report::default();
+    for item in sessions {
+        let outcome = if item.retained {
+            Outcome::default()
+        } else {
+            item.session
+                .prune(options, now, &mut report.busy, progress)?
+        };
+        if let Some(bytes) = outcome.bytes {
+            report.sessions += 1;
+            report.bytes = report.bytes.saturating_add(bytes);
+        }
+        progress.record(item.estimate, outcome.work, outcome.bytes);
+    }
+    report.artifacts = artifacts.prune(options, now, progress)?;
+    progress.draw();
+    Ok(report)
+}
+
+/// Discovers the selected incremental sessions and applies retention.
+fn plan_sessions(
     root: &Path,
     options: &Options,
     now: SystemTime,
-    progress: &ProgressBar,
-    process_style: ProgressStyle,
-    work_progress: &ProgressBar,
-) -> io::Result<Report> {
-    let interactive = progress.start_scan();
-    let mut report = Report::default();
+    estimate_sizes: bool,
+) -> io::Result<Vec<PlannedSession>> {
     let Some(root) = optional(fs::canonicalize(root))? else {
-        return Ok(report);
+        return Ok(Vec::new());
     };
-
-    let estimate_sizes = interactive && !options.dry_run;
     let mut plan = Vec::new();
     for dir in directories(&root)? {
         if options
@@ -124,47 +146,7 @@ pub fn prune(
         }
     }
 
-    if plan.is_empty() {
-        return Ok(report);
-    }
-    let mut remaining_work = plan
-        .iter()
-        .map(|item| item.estimate.work)
-        .fold(0, u64::saturating_add);
-    let mut remaining_bytes = plan
-        .iter()
-        .map(|item| item.estimate.bytes)
-        .fold(0, u64::saturating_add);
-    work_progress.start_estimate(remaining_work);
-    progress.start_processing(
-        plan.len(),
-        report.progress_message(options.dry_run, remaining_bytes),
-        process_style,
-    );
-
-    for item in plan {
-        let previous_count = report.sessions;
-        let actual_work = if item.retained {
-            0
-        } else {
-            item.session.prune(options, now, &mut report, progress)?
-        };
-        if interactive {
-            let done = if estimate_sizes {
-                actual_work
-            } else {
-                BASE_SESSION_WORK
-            };
-            remaining_work = remaining_work.saturating_sub(item.estimate.work);
-            remaining_bytes = remaining_bytes.saturating_sub(item.estimate.bytes);
-            work_progress.record_work(done, remaining_work);
-        }
-        let message = (report.sessions != previous_count || item.estimate.bytes > 0)
-            .then(|| report.progress_message(options.dry_run, remaining_bytes));
-        progress.record_session(message);
-    }
-    progress.force_draw();
-    Ok(report)
+    Ok(plan)
 }
 
 /// Discovers sessions and applies retention within each crate, newest first.
@@ -210,15 +192,10 @@ fn scan_profile(
             if retained {
                 keep -= 1;
             }
-            let estimate = if !estimate_sizes {
-                SessionEstimate {
-                    work: BASE_SESSION_WORK,
-                    ..SessionEstimate::default()
-                }
-            } else if retained {
-                SessionEstimate::default()
-            } else {
+            let estimate = if estimate_sizes && !retained {
                 session.estimate(now, options)
+            } else {
+                Estimate::default()
             };
             plan.push(PlannedSession {
                 session,
@@ -267,26 +244,20 @@ impl Session {
     }
 
     /// Sizes a potential removal while holding its lock, without changing the cache.
-    fn estimate(&self, now: SystemTime, options: &Options) -> SessionEstimate {
+    fn estimate(&self, now: SystemTime, options: &Options) -> Estimate {
         if !is_old(self.modified, now, options) {
-            return SessionEstimate::default();
+            return Estimate::default();
         }
         let Ok(_lock @ (CacheLock::Held(_) | CacheLock::Missing)) =
             CacheLock::try_acquire(&self.lock_path)
         else {
-            return SessionEstimate::default();
+            return Estimate::default();
         };
         // Sizing is advisory. Processing rechecks the session and reports current I/O errors.
         TreeStats::read(&self.path)
             .ok()
             .flatten()
-            .map_or_else(SessionEstimate::default, |stats| {
-                let removing = is_old(stats.modified, now, options);
-                SessionEstimate {
-                    work: stats.work(removing),
-                    bytes: if removing { stats.bytes } else { 0 },
-                }
-            })
+            .map_or_else(Estimate::default, |stats| stats.estimate(now, options))
     }
 
     /// Checks the age, removes the session under its lock, and returns the work performed.
@@ -294,51 +265,52 @@ impl Session {
         &self,
         options: &Options,
         now: SystemTime,
-        report: &mut Report,
-        progress: &ProgressBar,
-    ) -> io::Result<u64> {
+        busy: &mut usize,
+        progress: &Progress,
+    ) -> io::Result<Outcome> {
         if !is_old(self.modified, now, options) {
-            return Ok(0);
+            return Ok(Outcome::default());
         }
         let lock = CacheLock::try_acquire(&self.lock_path)?;
         match lock {
             CacheLock::Busy => {
-                report.busy += 1;
-                return Ok(0);
+                *busy += 1;
+                return Ok(Outcome::default());
             }
-            CacheLock::Unknown => return Ok(0),
+            CacheLock::Unknown => return Ok(Outcome::default()),
             _ => {}
         }
         let Some(stats) = TreeStats::read(&self.path)? else {
-            return Ok(0);
+            return Ok(Outcome::default());
         };
         if !is_old(stats.modified, now, options) {
-            return Ok(stats.work(false));
+            return Ok(Outcome {
+                work: stats.work(false),
+                bytes: None,
+            });
         }
 
-        let size = ByteSize::b(stats.bytes);
         if !options.dry_run {
-            progress.set_prefix(format!("Removing ({size})"));
+            progress.removing(stats.bytes);
             let removed = optional(at(&self.path, fs::remove_dir_all(&self.path)))?;
-            progress.set_prefix(CHECKING);
+            progress.checking();
             if removed.is_none() {
-                return Ok(stats.work(false));
+                return Ok(Outcome {
+                    work: stats.work(false),
+                    bytes: None,
+                });
             }
             if let CacheLock::Held(_) = &lock {
                 optional(at(&self.lock_path, fs::remove_file(&self.lock_path)))?;
             }
         }
         if options.dry_run || options.verbose {
-            let action = if options.dry_run {
-                "Would remove"
-            } else {
-                "Removed"
-            };
-            progress.suspend(|| println!("{action} {} ({size})", self.path.display()));
+            progress.list(options.action(), &self.path, stats.bytes);
         }
-        report.sessions += 1;
-        report.bytes = report.bytes.saturating_add(stats.bytes);
-        Ok(stats.work(!options.dry_run))
+        Ok(Outcome {
+            work: stats.work(!options.dry_run),
+            bytes: Some(stats.bytes),
+        })
     }
 }
 
@@ -374,6 +346,15 @@ impl CacheLock {
 }
 
 impl TreeStats {
+    /// Estimates the cost of checking an item and reports bytes for eligible removals.
+    fn estimate(&self, now: SystemTime, options: &Options) -> Estimate {
+        let removing = is_old(self.modified, now, options);
+        Estimate {
+            work: self.work(removing),
+            bytes: if removing { self.bytes } else { 0 },
+        }
+    }
+
     /// Weights filesystem entries and, for removals, logical file size.
     const fn work(&self, removing: bool) -> u64 {
         let size_work = if removing {
@@ -381,7 +362,7 @@ impl TreeStats {
         } else {
             0
         };
-        BASE_SESSION_WORK
+        BASE_ITEM_WORK
             .saturating_add(self.entries)
             .saturating_add(size_work)
     }

@@ -66,6 +66,15 @@ impl Options {
         }
         Self::parse_from(args)
     }
+
+    /// Describes listed or summarized removals.
+    pub(crate) const fn action(&self) -> &'static str {
+        if self.dry_run {
+            "Would remove"
+        } else {
+            "Removed"
+        }
+    }
 }
 
 /// Parses a human-readable duration, treating a bare integer as days.
