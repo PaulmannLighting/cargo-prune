@@ -29,13 +29,13 @@ fn main() -> ExitCode {
 fn run(options: &Options) -> Result<()> {
     let mut progress = Progress::new(options)?;
     if let Some(path) = &options.failed_install_dir {
-        cache::install::prune(
-            path,
-            &env::temp_dir(),
-            options,
-            SystemTime::now(),
-            &mut progress,
-        )?;
+        let temp = env::temp_dir();
+        let now = SystemTime::now();
+        if let Some(path) = path {
+            cache::install::prune(path, &temp, options, now, &mut progress)?;
+        } else {
+            cache::install::scan(&temp, options, now, &mut progress)?;
+        }
         return Ok(());
     }
     let dirs = cargo::output_dirs(options)?;

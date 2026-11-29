@@ -52,13 +52,17 @@ pub struct Options {
     #[arg(long, value_name = "PATH", visible_alias = "target-dir")]
     pub(crate) build_dir: Option<PathBuf>,
 
-    /// Remove the temporary build directory reported by a finished, failed cargo install.
+    /// Remove a failed install's temporary build directory, or scan for candidates if PATH is omitted.
+    #[expect(
+        clippy::option_option,
+        reason = "Clap uses nested Option for a flag with an optional value"
+    )]
     #[arg(
         long,
         value_name = "PATH",
         conflicts_with_all = ["artifacts", "keep_last", "profile", "target", "manifest_path", "build_dir"]
     )]
-    pub(crate) failed_install_dir: Option<PathBuf>,
+    pub(crate) failed_install_dir: Option<Option<PathBuf>>,
 
     /// List each removed session, artifact, or temporary directory.
     #[arg(short, long)]

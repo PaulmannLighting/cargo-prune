@@ -59,15 +59,21 @@ impl Fixture {
         run(&mut cmd)
     }
 
-    /// Selects the fixture as the host temporary directory for an install cleanup.
-    fn prune_install(&self, path: &Path) -> Command {
+    /// Runs failed-install mode with the fixture as the system temporary directory.
+    fn install_command(&self) -> Command {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_cargo-prune"));
         cmd.current_dir(&self.0)
             .env("TMPDIR", &self.0)
             .env("TMP", &self.0)
             .env("TEMP", &self.0)
-            .arg("--failed-install-dir")
-            .arg(path);
+            .arg("--failed-install-dir");
+        cmd
+    }
+
+    /// Requests cleanup of a single failed install.
+    fn prune_install(&self, path: &Path) -> Command {
+        let mut cmd = self.install_command();
+        cmd.arg(path);
         cmd
     }
 }
@@ -195,6 +201,39 @@ fn artifact_pruning_skips_locked_profiles() {
     }
     assert!(fixture.prune(&args).contains("Removed 1 build artifact(s)"));
     assert!(!binary.exists() && profile.join(".cargo-lock").is_file());
+}
+
+#[test]
+fn failed_install_scan_lists_candidates_and_preserves_every_directory() {
+    let fixture = Fixture::new();
+    let leftover = fixture.0.join("cargo-installA1b2C3/release");
+    let active = fixture.0.join("cargo-installD4e5F6/release");
+    let no_lock = fixture.0.join("cargo-installG7h8I9/release");
+    let unrelated = fixture.0.join("unrelated/release");
+    let paths = [&leftover, &active, &no_lock, &unrelated];
+    for profile in paths {
+        fs::create_dir_all(profile).unwrap();
+        fs::write(profile.join("artifact"), b"artifact").unwrap();
+    }
+    File::create(leftover.join(".cargo-lock")).unwrap();
+    File::create(unrelated.join(".cargo-lock")).unwrap();
+    let lock = File::create(active.join(".cargo-lock")).unwrap();
+    lock.try_lock().unwrap();
+
+    let aged = run(&mut fixture.install_command());
+    assert!(aged.contains("Found 0 candidate Cargo install"));
+    let output = run(fixture.install_command().arg("--older-than=0"));
+    assert!(output.contains("Found 1 candidate Cargo install directory(s) (8 B)"));
+    assert!(output.contains("Skipped 1 locked Cargo install directory(s)"));
+    assert!(output.contains("cargo-installA1b2C3"));
+    assert!(!output.contains("cargo-installD4e5F6"));
+    assert!(!output.contains("cargo-installG7h8I9"));
+    assert!(!output.contains("unrelated"));
+    assert!(
+        paths
+            .iter()
+            .all(|profile| profile.join("artifact").is_file())
+    );
 }
 
 #[test]

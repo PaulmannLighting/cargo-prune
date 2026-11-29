@@ -36,7 +36,7 @@ pub struct Progress {
     display: ProgressBar,
     work: ProgressBar,
     style: ProgressStyle,
-    dry_run: bool,
+    preview_label: Option<&'static str>,
     remaining: Estimate,
     count: usize,
     bytes: u64,
@@ -45,12 +45,23 @@ pub struct Progress {
 impl Progress {
     /// Creates the display and the hidden ETA tracker.
     pub fn new(options: &Options) -> Result<Self, TemplateError> {
-        let (scan_message, items) = if options.failed_install_dir.is_some() {
+        let scan_installs = matches!(options.failed_install_dir, Some(None));
+        let (scan_message, items) = if scan_installs {
+            (
+                "Scanning for temporary Cargo install directories",
+                "directories",
+            )
+        } else if options.failed_install_dir.is_some() {
             ("Scanning temporary Cargo install directory", "directory")
         } else if options.artifacts {
             ("Scanning incremental caches and build artifacts", "items")
         } else {
             ("Scanning incremental caches", "sessions")
+        };
+        let preview_label = if scan_installs {
+            Some("found")
+        } else {
+            options.dry_run.then_some("eligible")
         };
         let display = ProgressBar::new_spinner()
             .with_style(ProgressStyle::with_template(SCAN_TEMPLATE)?)
@@ -79,7 +90,7 @@ impl Progress {
             display,
             work,
             style,
-            dry_run: options.dry_run,
+            preview_label,
             remaining: Estimate::default(),
             count: 0,
             bytes: 0,
@@ -93,7 +104,7 @@ impl Progress {
         }
         self.display.tick();
         self.display.enable_steady_tick(PROGRESS_TICK);
-        !self.dry_run
+        self.preview_label.is_none()
     }
 
     /// Switches to a determinate bar for all discovered items.
@@ -104,7 +115,7 @@ impl Progress {
         if self.display.is_hidden() || items == 0 {
             return;
         }
-        if self.dry_run {
+        if self.preview_label.is_some() {
             self.remaining.work = (items as u64).saturating_mul(DRY_RUN_ITEM_WORK);
         } else {
             for estimate in estimates {
@@ -126,7 +137,7 @@ impl Progress {
         if self.display.is_hidden() {
             return;
         }
-        let (estimated_work, completed) = if self.dry_run {
+        let (estimated_work, completed) = if self.preview_label.is_some() {
             (DRY_RUN_ITEM_WORK, DRY_RUN_ITEM_WORK)
         } else {
             (estimate.work, work)
@@ -179,11 +190,10 @@ impl Progress {
     /// Formats the running count and byte totals.
     fn message(&self) -> String {
         let size = ByteSize::b(self.bytes);
-        if self.dry_run {
-            format!("{} eligible ({size})", self.count)
-        } else {
-            let total = ByteSize::b(self.bytes.saturating_add(self.remaining.bytes));
-            format!("{} removed ({size}/{total})", self.count)
+        if let Some(label) = self.preview_label {
+            return format!("{} {label} ({size})", self.count);
         }
+        let total = ByteSize::b(self.bytes.saturating_add(self.remaining.bytes));
+        format!("{} removed ({size}/{total})", self.count)
     }
 }

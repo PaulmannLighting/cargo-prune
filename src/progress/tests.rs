@@ -213,6 +213,18 @@ fn tracks_failed_install_bytes_in_preview_and_removal() {
     let install = fixture.0.join("cargo-installA1b2C3");
     fixture.artifact("cargo-installA1b2C3/release/.cargo-lock", 0);
     fixture.artifact("cargo-installA1b2C3/release/example", SMALL_FILE_BYTES);
+    let scan_options = Options::try_parse_from(["--failed-install-dir", "--older-than=0"]).unwrap();
+    let ((), scan) = fixture.record(&scan_options, None, |progress| {
+        cache::install::scan(&fixture.0, &scan_options, SystemTime::now(), progress).unwrap();
+    });
+    assert!(
+        scan[0]
+            .text
+            .contains("Scanning for temporary Cargo install directories")
+    );
+    frame(&scan, "0/1 directories", "0 found (0 B)");
+    frame(&scan, "1/1 directories | ETA 0s", "1 found (5 B)");
+    assert!(install.is_dir());
     let args = [
         "--failed-install-dir",
         install.to_str().unwrap(),
