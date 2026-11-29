@@ -58,6 +58,18 @@ impl Fixture {
         cmd.arg("--build-dir").arg(&self.0).args(args);
         run(&mut cmd)
     }
+
+    /// Selects the fixture as the host temporary directory for an install cleanup.
+    fn prune_install(&self, path: &Path) -> Command {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_cargo-prune"));
+        cmd.current_dir(&self.0)
+            .env("TMPDIR", &self.0)
+            .env("TMP", &self.0)
+            .env("TEMP", &self.0)
+            .arg("--failed-install-dir")
+            .arg(path);
+        cmd
+    }
 }
 
 impl Drop for Fixture {
@@ -183,6 +195,99 @@ fn artifact_pruning_skips_locked_profiles() {
     }
     assert!(fixture.prune(&args).contains("Removed 1 build artifact(s)"));
     assert!(!binary.exists() && profile.join(".cargo-lock").is_file());
+}
+
+#[test]
+fn failed_install_cleanup_previews_and_removes_only_the_reported_directory() {
+    let fixture = Fixture::new();
+    let install = fixture.0.join("cargo-installA1b2C3");
+    let profile = install.join("aarch64-unknown-linux-gnu/release");
+    fs::create_dir_all(&profile).unwrap();
+    let lock_path = profile.join(".cargo-lock");
+    File::create(&lock_path).unwrap();
+    let artifact = profile.join("artifact");
+    fs::write(&artifact, b"artifact").unwrap();
+
+    let another = fixture.0.join("cargo-installX1y2Z3");
+    fs::create_dir_all(another.join("release")).unwrap();
+    File::create(another.join("release/.cargo-lock")).unwrap();
+    assert!(run(&mut fixture.prune_install(&install)).contains("Removed 0 temporary"));
+    assert!(
+        run(fixture
+            .prune_install(&install)
+            .args(["--older-than=0", "--dry-run"]))
+        .contains("Would remove 1 temporary Cargo install directory(s) (8 B)")
+    );
+    assert!(artifact.is_file());
+    assert!(
+        run(fixture.prune_install(&install).arg("--older-than=0"))
+            .contains("Removed 1 temporary Cargo install directory(s) (8 B)")
+    );
+    assert!(!install.exists() && another.is_dir());
+    assert!(
+        run(fixture.prune_install(&install).arg("--older-than=0")).contains("Removed 0 temporary")
+    );
+}
+
+#[test]
+fn failed_install_cleanup_preserves_locked_unrecognized_and_external_directories() {
+    let fixture = Fixture::new();
+    let outside = Fixture::new();
+    let install = fixture.0.join("cargo-installA1b2C3");
+    let profile = install.join("release");
+    fs::create_dir_all(&profile).unwrap();
+    let artifact = profile.join("artifact");
+    fs::write(&artifact, b"artifact").unwrap();
+
+    let mut command = fixture.prune_install(&install);
+    command.arg("--older-than=0");
+    assert!(run(&mut command).contains("no Cargo build lock was found"));
+    let lock = File::create(profile.join(".cargo-build-lock")).unwrap();
+    lock.try_lock().unwrap();
+    assert!(run(&mut command).contains("Skipped locked Cargo install directory"));
+    assert!(artifact.is_file());
+
+    let external_install = outside.0.join("cargo-installA1b2C3");
+    fs::create_dir(&external_install).unwrap();
+    assert!(
+        !fixture
+            .prune_install(&external_install)
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    assert!(external_install.is_dir());
+}
+
+#[cfg(unix)]
+#[test]
+fn failed_install_cleanup_preserves_linked_directories() {
+    use std::os::unix::fs::symlink;
+
+    let fixture = Fixture::new();
+    let outside = Fixture::new();
+    let install = fixture.0.join("cargo-installA1b2C3");
+    let external = outside.0.join("file");
+    fs::write(&external, b"outside").unwrap();
+
+    symlink(&outside.0, &install).unwrap();
+    let output = fixture
+        .prune_install(&install)
+        .arg("--older-than=0")
+        .output()
+        .unwrap();
+    assert!(!output.status.success() && install.is_symlink());
+    fs::remove_file(&install).unwrap();
+
+    let profile = install.join("release");
+    fs::create_dir_all(&profile).unwrap();
+    File::create(profile.join(".cargo-lock")).unwrap();
+    symlink(&outside.0, profile.join("linked")).unwrap();
+    assert!(
+        run(fixture.prune_install(&install).arg("--older-than=0")).contains("Removed 0 temporary")
+    );
+    assert!(install.is_dir() && external.is_file());
 }
 
 #[cfg(unix)]

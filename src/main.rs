@@ -1,5 +1,6 @@
-//! Cargo subcommand for pruning stale incremental compilation sessions.
+//! Cargo subcommand for pruning stale build caches and temporary install artifacts.
 
+use std::env;
 use std::process::ExitCode;
 use std::time::SystemTime;
 
@@ -26,8 +27,18 @@ fn main() -> ExitCode {
 
 /// Finds the selected output directories and reports the effect of pruning them.
 fn run(options: &Options) -> Result<()> {
+    let mut progress = Progress::new(options)?;
+    if let Some(path) = &options.failed_install_dir {
+        cache::install::prune(
+            path,
+            &env::temp_dir(),
+            options,
+            SystemTime::now(),
+            &mut progress,
+        )?;
+        return Ok(());
+    }
     let dirs = cargo::output_dirs(options)?;
-    let mut progress = Progress::new(options.dry_run, options.artifacts)?;
     let report = cache::prune(&dirs, options, SystemTime::now(), &mut progress);
     progress.finish();
     let report = report?;

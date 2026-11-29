@@ -8,6 +8,8 @@ use bytesize::ByteSize;
 use indicatif::style::TemplateError;
 use indicatif::{HumanDuration, ProgressBar, ProgressState, ProgressStyle};
 
+use crate::cli::Options;
+
 #[cfg(test)]
 mod tests;
 
@@ -42,13 +44,14 @@ pub struct Progress {
 
 impl Progress {
     /// Creates the display and the hidden ETA tracker.
-    pub fn new(dry_run: bool, artifacts: bool) -> Result<Self, TemplateError> {
-        let scan_message = if artifacts {
-            "Scanning incremental caches and build artifacts"
+    pub fn new(options: &Options) -> Result<Self, TemplateError> {
+        let (scan_message, items) = if options.failed_install_dir.is_some() {
+            ("Scanning temporary Cargo install directory", "directory")
+        } else if options.artifacts {
+            ("Scanning incremental caches and build artifacts", "items")
         } else {
-            "Scanning incremental caches"
+            ("Scanning incremental caches", "sessions")
         };
-        let items = if artifacts { "items" } else { "sessions" };
         let display = ProgressBar::new_spinner()
             .with_style(ProgressStyle::with_template(SCAN_TEMPLATE)?)
             .with_message(scan_message);
@@ -76,7 +79,7 @@ impl Progress {
             display,
             work,
             style,
-            dry_run,
+            dry_run: options.dry_run,
             remaining: Estimate::default(),
             count: 0,
             bytes: 0,

@@ -15,6 +15,7 @@ use crate::cli::Options;
 use crate::progress::{Estimate, Progress};
 
 pub mod artifacts;
+pub mod install;
 
 const INCREMENTAL: &str = "incremental";
 const HOST: &str = "host";
@@ -318,7 +319,7 @@ impl CacheLock {
     /// Tries both lock styles on Unix for compatibility with older toolchains.
     fn try_acquire(path: &Path) -> io::Result<Self> {
         match metadata(path)? {
-            Some(info) if info.is_file() => {}
+            Some(info) if info.is_file() && !is_reparse_point(&info) => {}
             Some(_) => return Ok(Self::Unknown),
             None => return Ok(Self::Missing),
         }
@@ -369,7 +370,8 @@ impl TreeStats {
 
     /// Inspects a complete directory tree without following symlinks or accepting special files.
     fn read(path: &Path) -> io::Result<Option<Self>> {
-        let Some(root) = metadata(path)?.filter(Metadata::is_dir) else {
+        let Some(root) = metadata(path)?.filter(|info| info.is_dir() && !is_reparse_point(info))
+        else {
             return Ok(None);
         };
         let mut stats = Self {
@@ -388,7 +390,9 @@ impl TreeStats {
                 let Some(info) = optional(at(&path, entry.metadata()))? else {
                     return Ok(None);
                 };
-                if info.is_dir() {
+                if is_reparse_point(&info) {
+                    return Ok(None);
+                } else if info.is_dir() {
                     pending.push(path.clone());
                 } else if info.is_file() {
                     stats.bytes = stats.bytes.saturating_add(info.len());
@@ -435,6 +439,21 @@ fn is_old(modified: SystemTime, now: SystemTime, options: &Options) -> bool {
 /// Reads metadata without following symlinks.
 fn metadata(path: &Path) -> io::Result<Option<Metadata>> {
     optional(at(path, fs::symlink_metadata(path)))
+}
+
+/// Detects Windows reparse points, including directory junctions.
+#[cfg(windows)]
+fn is_reparse_point(info: &Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+    info.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+}
+
+/// On other platforms, directory entries are checked by file type.
+#[cfg(not(windows))]
+const fn is_reparse_point(_: &Metadata) -> bool {
+    false
 }
 
 /// Treats entries concurrently removed by Cargo or rustc as absent.

@@ -11,7 +11,7 @@ use clap::builder::{OsStringValueParser, TypedValueParser};
 const DEFAULT_AGE: &str = "30d";
 const DEFAULT_KEEP_LAST: usize = 0;
 
-/// Prune stale Rust incremental compilation caches.
+/// Prune stale Rust build caches and temporary install artifacts.
 #[derive(Parser)]
 #[command(
     bin_name = "cargo prune",
@@ -52,7 +52,15 @@ pub struct Options {
     #[arg(long, value_name = "PATH", visible_alias = "target-dir")]
     pub(crate) build_dir: Option<PathBuf>,
 
-    /// List each removed session and artifact.
+    /// Remove the temporary build directory reported by a finished, failed cargo install.
+    #[arg(
+        long,
+        value_name = "PATH",
+        conflicts_with_all = ["artifacts", "keep_last", "profile", "target", "manifest_path", "build_dir"]
+    )]
+    pub(crate) failed_install_dir: Option<PathBuf>,
+
+    /// List each removed session, artifact, or temporary directory.
     #[arg(short, long)]
     pub(crate) verbose: bool,
 }

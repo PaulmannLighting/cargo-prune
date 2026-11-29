@@ -218,7 +218,7 @@ fn add_profile(
 }
 
 /// Holds Cargo's existing profile locks without creating files during a dry run.
-fn lock_profiles(profiles: &[PathBuf]) -> io::Result<Option<Vec<File>>> {
+pub(super) fn lock_profiles(profiles: &[PathBuf]) -> io::Result<Option<Vec<File>>> {
     let mut locks = Vec::new();
     for profile in profiles {
         if !still_present(profile)? {

@@ -160,7 +160,23 @@ impl Fixture {
     /// Records progress and acquires the optional lock after sizing.
     fn prune(&self, args: &[&str], lock: Option<&Path>) -> (Report, Vec<Frame>) {
         let options = Options::try_parse_from(args).unwrap();
-        let mut progress = super::Progress::new(options.dry_run, options.artifacts).unwrap();
+        let dirs = OutputDirs {
+            build: self.0.clone(),
+            target: self.0.clone(),
+        };
+        self.record(&options, lock, |progress| {
+            let report = cache::prune(&dirs, &options, SystemTime::now(), progress).unwrap();
+            progress.finish();
+            report
+        })
+    }
+
+    /// Runs a prune operation with the recording terminal attached.
+    fn record<T, F>(&self, options: &Options, lock: Option<&Path>, prune: F) -> (T, Vec<Frame>)
+    where
+        F: FnOnce(&mut super::Progress) -> T,
+    {
+        let mut progress = super::Progress::new(options).unwrap();
         let lock = lock.map(|path| {
             File::options()
                 .read(true)
@@ -180,12 +196,7 @@ impl Fixture {
                 recording: Arc::clone(&recording),
                 work: progress.work.clone(),
             })));
-        let dirs = OutputDirs {
-            build: self.0.clone(),
-            target: self.0.clone(),
-        };
-        let report = cache::prune(&dirs, &options, SystemTime::now(), &mut progress).unwrap();
-        progress.finish();
+        let report = prune(&mut progress);
         let mut recording = recording.lock().unwrap();
         assert_eq!(
             recording.locked,
@@ -194,6 +205,43 @@ impl Fixture {
         );
         (report, mem::take(&mut recording.frames))
     }
+}
+
+#[test]
+fn tracks_failed_install_bytes_in_preview_and_removal() {
+    let fixture = Fixture::new();
+    let install = fixture.0.join("cargo-installA1b2C3");
+    fixture.artifact("cargo-installA1b2C3/release/.cargo-lock", 0);
+    fixture.artifact("cargo-installA1b2C3/release/example", SMALL_FILE_BYTES);
+    let args = [
+        "--failed-install-dir",
+        install.to_str().unwrap(),
+        "--older-than=0",
+    ];
+    let preview_args = [&args[..], &["--dry-run"]].concat();
+    let record = |args: &[&str]| {
+        let options = Options::try_parse_from(args).unwrap();
+        let ((), frames) = fixture.record(&options, None, |progress| {
+            cache::install::prune(&install, &fixture.0, &options, SystemTime::now(), progress)
+                .unwrap();
+        });
+        frames
+    };
+
+    let preview = record(&preview_args);
+    assert!(
+        preview[0]
+            .text
+            .contains("Scanning temporary Cargo install directory")
+    );
+    frame(&preview, "0/1 directory", "0 eligible (0 B)");
+    frame(&preview, "1/1 directory | ETA 0s", "1 eligible (5 B)");
+    assert!(install.is_dir());
+
+    let removed = record(&args);
+    frame(&removed, "0/1 directory", "0 removed (0 B/5 B)");
+    frame(&removed, "1/1 directory | ETA 0s", "1 removed (5 B/5 B)");
+    assert!(!install.exists());
 }
 
 impl Drop for Fixture {

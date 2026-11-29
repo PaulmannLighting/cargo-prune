@@ -28,6 +28,7 @@ By default, sessions with no files or directories modified in the last 30 days a
 | `-n`, `--dry-run` | Preview eligible removals and their sizes without deleting anything. |
 | `--older-than DURATION` | Set the minimum age with a duration such as `1d`, `2h`, `90m`, `1h30m`, or `4.2s`. Bare integers mean days. The default is `30d`. |
 | `--artifacts` | Also remove stale binaries, libraries, examples, dependency artifacts, and build-script output. |
+| `--failed-install-dir PATH` | Clean the temporary build directory reported by a failed `cargo install`. Runs independently of workspace cleanup. |
 | `--keep-last COUNT` | Preserve up to this many completed sessions per crate cache. The default is 0. |
 | `--profile NAME` | Limit pruning to one profile. `dev` and `test` select `debug`, and `bench` selects `release`. |
 | `--target NAME` | Select a target directory name, or `host` for builds that omit Cargo's `--target`. |
@@ -42,3 +43,17 @@ With `--artifacts`, Cargo's target and intermediate build directories are both s
 The output displays logical cache file sizes using units such as `B`, `KiB`, `MiB`, and `GiB`. Actual disk space recovered can differ, for example when another file still hard-links to the same data. Sessions locked by a running compiler are skipped.
 
 On an interactive terminal, a spinner runs while scanning. The progress bar on stderr counts processed sessions and, with `--artifacts`, build artifacts in the same total. The count includes discovered items that are kept or skipped. During pruning, the bar shows bytes removed out of the estimated total and updates that estimate and the ETA as items are rechecked. During dry runs, the bar shows the running size of eligible items and estimates the remaining time from the item processing rate. Summaries and individual listings go to stdout.
+
+## Failed installs
+
+After a `cargo install` from a registry or Git fails, Cargo may report a path where it kept intermediate artifacts. Pass that exact path after the install and any retries using it have exited. The command works outside a workspace.
+
+```sh
+cargo prune --failed-install-dir /tmp/cargo-installA1b2C3 --older-than 0 --dry-run
+```
+
+On Windows, pass the quoted path Cargo reported, for example `"$env:TEMP\cargo-installA1b2C3"` in PowerShell. Cargo and cargo-prune use the platform's configured temporary directory. Run the cleanup with the same temporary-directory environment as the install.
+
+Cargo-prune checks for a Cargo-named directory with existing build lock files directly under the temporary directory. It skips the whole install directory if a lock is busy or the tree contains symbolic links or Windows reparse points. Cargo's locks cover compilation, so use this mode only for a directory reported by a completed failure. The same 30-day age threshold applies to the newest modification in the tree. Use `--older-than 0` to preview or remove a recent failure, and omit `--dry-run` to remove it.
+
+On an interactive terminal, the same progress display shows the scan and the size of the temporary directory being removed.
