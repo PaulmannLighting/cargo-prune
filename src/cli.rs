@@ -11,8 +11,12 @@ use clap::builder::{OsStringValueParser, TypedValueParser};
 const DEFAULT_AGE: &str = "30d";
 const DEFAULT_KEEP_LAST: usize = 0;
 
-/// Prune stale Rust build caches and temporary install artifacts.
+/// Prune stale Rust build caches and list temporary Cargo output.
 #[derive(Parser)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "Clap maps command-line flags to booleans and enforces mode conflicts"
+)]
 #[command(
     bin_name = "cargo prune",
     version,
@@ -52,19 +56,17 @@ pub struct Options {
     #[arg(long, value_name = "PATH", visible_alias = "target-dir")]
     pub(crate) build_dir: Option<PathBuf>,
 
-    /// Remove a failed install's temporary build directory, or scan for candidates if PATH is omitted.
-    #[expect(
-        clippy::option_option,
-        reason = "Clap uses nested Option for a flag with an optional value"
-    )]
+    /// List Cargo build output under the system temporary directory without deleting it.
     #[arg(
         long,
-        value_name = "PATH",
-        conflicts_with_all = ["artifacts", "keep_last", "profile", "target", "manifest_path", "build_dir"]
+        conflicts_with_all = [
+            "dry_run", "age", "artifacts", "keep_last", "profile", "target", "manifest_path",
+            "build_dir", "verbose"
+        ]
     )]
-    pub(crate) failed_install_dir: Option<Option<PathBuf>>,
+    pub(crate) scan_temp: bool,
 
-    /// List each removed session, artifact, or temporary directory.
+    /// List each removed session and artifact.
     #[arg(short, long)]
     pub(crate) verbose: bool,
 }

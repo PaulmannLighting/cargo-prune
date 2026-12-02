@@ -58,24 +58,6 @@ impl Fixture {
         cmd.arg("--build-dir").arg(&self.0).args(args);
         run(&mut cmd)
     }
-
-    /// Runs failed-install mode with the fixture as the system temporary directory.
-    fn install_command(&self) -> Command {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_cargo-prune"));
-        cmd.current_dir(&self.0)
-            .env("TMPDIR", &self.0)
-            .env("TMP", &self.0)
-            .env("TEMP", &self.0)
-            .arg("--failed-install-dir");
-        cmd
-    }
-
-    /// Requests cleanup of a single failed install.
-    fn prune_install(&self, path: &Path) -> Command {
-        let mut cmd = self.install_command();
-        cmd.arg(path);
-        cmd
-    }
 }
 
 impl Drop for Fixture {
@@ -204,129 +186,137 @@ fn artifact_pruning_skips_locked_profiles() {
 }
 
 #[test]
-fn failed_install_scan_lists_candidates_and_preserves_every_directory() {
+fn temporary_output_scan_finds_build_roots_without_pruning() {
     let fixture = Fixture::new();
-    let leftover = fixture.0.join("cargo-installA1b2C3/release");
-    let active = fixture.0.join("cargo-installD4e5F6/release");
-    let no_lock = fixture.0.join("cargo-installG7h8I9/release");
-    let unrelated = fixture.0.join("unrelated/release");
-    let paths = [&leftover, &active, &no_lock, &unrelated];
-    for profile in paths {
-        fs::create_dir_all(profile).unwrap();
-        fs::write(profile.join("artifact"), b"artifact").unwrap();
+    let package = fixture.0.join("package-output");
+    let staging = fixture.0.join("package-build");
+    let scratch = fixture.0.join("scratch/target");
+    let failed = fixture.0.join("cargo-installA1b2C3");
+    let unrelated = fixture.0.join("unrelated");
+    for path in [&package, &staging, &scratch, &failed, &unrelated] {
+        fs::create_dir_all(path).unwrap();
     }
-    File::create(leftover.join(".cargo-lock")).unwrap();
-    File::create(unrelated.join(".cargo-lock")).unwrap();
-    let lock = File::create(active.join(".cargo-lock")).unwrap();
-    lock.try_lock().unwrap();
-
-    let aged = run(&mut fixture.install_command());
-    assert!(aged.contains("Found 0 candidate Cargo install"));
-    let output = run(fixture.install_command().arg("--older-than=0"));
-    assert!(output.contains("Found 1 candidate Cargo install directory(s) (8 B)"));
-    assert!(output.contains("Skipped 1 locked Cargo install directory(s)"));
-    assert!(output.contains("cargo-installA1b2C3"));
-    assert!(!output.contains("cargo-installD4e5F6"));
-    assert!(!output.contains("cargo-installG7h8I9"));
-    assert!(!output.contains("unrelated"));
-    assert!(
-        paths
-            .iter()
-            .all(|profile| profile.join("artifact").is_file())
-    );
-}
-
-#[test]
-fn failed_install_cleanup_previews_and_removes_only_the_reported_directory() {
-    let fixture = Fixture::new();
-    let install = fixture.0.join("cargo-installA1b2C3");
-    let profile = install.join("aarch64-unknown-linux-gnu/release");
-    fs::create_dir_all(&profile).unwrap();
-    let lock_path = profile.join(".cargo-lock");
-    File::create(&lock_path).unwrap();
-    let artifact = profile.join("artifact");
-    fs::write(&artifact, b"artifact").unwrap();
-
-    let another = fixture.0.join("cargo-installX1y2Z3");
-    fs::create_dir_all(another.join("release")).unwrap();
-    File::create(another.join("release/.cargo-lock")).unwrap();
-    assert!(run(&mut fixture.prune_install(&install)).contains("Removed 0 temporary"));
-    assert!(
-        run(fixture
-            .prune_install(&install)
-            .args(["--older-than=0", "--dry-run"]))
-        .contains("Would remove 1 temporary Cargo install directory(s) (8 B)")
-    );
-    assert!(artifact.is_file());
-    assert!(
-        run(fixture.prune_install(&install).arg("--older-than=0"))
-            .contains("Removed 1 temporary Cargo install directory(s) (8 B)")
-    );
-    assert!(!install.exists() && another.is_dir());
-    assert!(
-        run(fixture.prune_install(&install).arg("--older-than=0")).contains("Removed 0 temporary")
-    );
-}
-
-#[test]
-fn failed_install_cleanup_preserves_locked_unrecognized_and_external_directories() {
-    let fixture = Fixture::new();
-    let outside = Fixture::new();
-    let install = fixture.0.join("cargo-installA1b2C3");
-    let profile = install.join("release");
-    fs::create_dir_all(&profile).unwrap();
-    let artifact = profile.join("artifact");
-    fs::write(&artifact, b"artifact").unwrap();
-
-    let mut command = fixture.prune_install(&install);
-    command.arg("--older-than=0");
-    assert!(run(&mut command).contains("no Cargo build lock was found"));
-    let lock = File::create(profile.join(".cargo-build-lock")).unwrap();
-    lock.try_lock().unwrap();
-    assert!(run(&mut command).contains("Skipped locked Cargo install directory"));
-    assert!(artifact.is_file());
-
-    let external_install = outside.0.join("cargo-installA1b2C3");
-    fs::create_dir(&external_install).unwrap();
-    assert!(
-        !fixture
-            .prune_install(&external_install)
-            .output()
-            .unwrap()
-            .status
-            .success()
-    );
-    assert!(external_install.is_dir());
-}
-
-#[cfg(unix)]
-#[test]
-fn failed_install_cleanup_preserves_linked_directories() {
-    use std::os::unix::fs::symlink;
-
-    let fixture = Fixture::new();
-    let outside = Fixture::new();
-    let install = fixture.0.join("cargo-installA1b2C3");
-    let external = outside.0.join("file");
-    fs::write(&external, b"outside").unwrap();
-
-    symlink(&outside.0, &install).unwrap();
-    let output = fixture
-        .prune_install(&install)
-        .arg("--older-than=0")
-        .output()
-        .unwrap();
-    assert!(!output.status.success() && install.is_symlink());
-    fs::remove_file(&install).unwrap();
-
-    let profile = install.join("release");
+    let crate_file = package.join("package/example.crate");
+    fs::create_dir(crate_file.parent().unwrap()).unwrap();
+    fs::write(&crate_file, b"archive").unwrap();
+    fs::write(package.join("CACHEDIR.TAG"), b"cache").unwrap();
+    fs::create_dir_all(staging.join("package/tmp-crate")).unwrap();
+    fs::write(staging.join("package/tmp-crate/example.crate"), b"copy").unwrap();
+    fs::write(staging.join("CACHEDIR.TAG"), b"cache").unwrap();
+    fs::write(scratch.join(".rustc_info.json"), b"{}").unwrap();
+    let profile = failed.join("aarch64-unknown-linux-gnu/release");
     fs::create_dir_all(&profile).unwrap();
     File::create(profile.join(".cargo-lock")).unwrap();
-    symlink(&outside.0, profile.join("linked")).unwrap();
+    fs::write(profile.join("artifact"), b"fixture").unwrap();
+    fs::write(unrelated.join("CACHEDIR.TAG"), b"cache").unwrap();
+
+    let mut command = Command::new(env!("CARGO_BIN_EXE_cargo-prune"));
+    let output = run(command
+        .env("TMPDIR", &fixture.0)
+        .env("TMP", &fixture.0)
+        .env("TEMP", &fixture.0)
+        .arg("--scan-temp"));
+    assert!(output.contains("Found 4 Cargo output directories"));
+    assert!(output.contains("package-output (12 B)"));
+    assert!(output.contains("target (2 B)"));
+    assert!(output.contains("cargo-installA1b2C3 (7 B)"));
+    assert!(output.contains("package-build (9 B)"));
+    assert!(output.find("package-output").unwrap() < output.find("scratch").unwrap());
+    assert!(!output.contains("unrelated"));
+    assert!(crate_file.is_file() && scratch.is_dir() && unrelated.is_dir());
+}
+
+#[test]
+fn artifact_pruning_reclaims_stale_package_archives_under_cargo_locks() {
+    let fixture = Fixture::new();
+    let package = fixture.0.join("package");
+    let scratch = package.join("tmp-crate");
+    fs::create_dir_all(&scratch).unwrap();
+    let archive = package.join("example-1.0.0.crate");
+    let scratch_archive = scratch.join("example-1.0.0.crate");
+    let active = package.join("active-1.0.0.crate");
+    let active_scratch = scratch.join("active-1.0.0.crate");
+    let uploading = package.join("uploading-1.0.0.crate");
+    let legacy = package.join("legacy-1.0.0.crate");
+    let legacy_scratch = package.join(".legacy-1.0.0.crate");
+    let recent = package.join("recent-1.0.0.crate");
+    let unrelated = package.join("notes.txt");
+    for path in [
+        &archive,
+        &scratch_archive,
+        &active,
+        &active_scratch,
+        &uploading,
+        &legacy,
+        &legacy_scratch,
+        &unrelated,
+    ] {
+        fs::write(path, b"archive").unwrap();
+        File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(UNIX_EPOCH + OLD_ARTIFACT_TIME)
+            .unwrap();
+    }
+    fs::write(&recent, b"archive").unwrap();
+    let scratch_lock = File::options()
+        .read(true)
+        .write(true)
+        .open(&active_scratch)
+        .unwrap();
+    let upload_lock = File::options()
+        .read(true)
+        .write(true)
+        .open(&uploading)
+        .unwrap();
+    let legacy_lock = File::options()
+        .read(true)
+        .write(true)
+        .open(&legacy_scratch)
+        .unwrap();
+    scratch_lock.try_lock().unwrap();
+    upload_lock.try_lock().unwrap();
+    legacy_lock.try_lock().unwrap();
+
+    let args = ["--artifacts", "--older-than=1d"];
+    let filtered = fixture.prune(&["--artifacts", "--older-than=1d", "--profile=release"]);
+    assert!(filtered.contains("Removed 0 build artifact(s)"));
+    let preview = fixture.prune(&[&args[..], &["--dry-run"]].concat());
+    assert!(preview.contains("Would remove 2 build artifact(s) (14 B)"));
+    assert!(preview.contains("Would clear"));
+    assert!(archive.is_file() && fs::metadata(&scratch_archive).unwrap().len() > 0);
+
     assert!(
-        run(fixture.prune_install(&install).arg("--older-than=0")).contains("Removed 0 temporary")
+        fixture
+            .prune(&args)
+            .contains("Removed 2 build artifact(s) (14 B)")
     );
-    assert!(install.is_dir() && external.is_file());
+    assert!(!archive.exists());
+    assert_eq!(fs::metadata(&scratch_archive).unwrap().len(), 0);
+    assert!(
+        [
+            &active,
+            &active_scratch,
+            &uploading,
+            &legacy,
+            &legacy_scratch,
+            &recent,
+            &unrelated
+        ]
+        .iter()
+        .all(|path| fs::metadata(path).unwrap().len() == 7)
+    );
+    assert!(fixture.prune(&args).contains("Removed 0 build artifact(s)"));
+
+    drop((scratch_lock, upload_lock, legacy_lock));
+    assert!(
+        fixture
+            .prune(&args)
+            .contains("Removed 4 build artifact(s) (28 B)")
+    );
+    assert!(!active.exists() && !uploading.exists() && !legacy.exists());
+    assert_eq!(fs::metadata(active_scratch).unwrap().len(), 0);
 }
 
 #[cfg(unix)]

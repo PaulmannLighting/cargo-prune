@@ -1,4 +1,4 @@
-//! Cargo subcommand for pruning stale build caches and temporary install artifacts.
+//! Cargo subcommand for pruning stale build caches and listing temporary Cargo output.
 
 use std::env;
 use std::process::ExitCode;
@@ -28,14 +28,8 @@ fn main() -> ExitCode {
 /// Finds the selected output directories and reports the effect of pruning them.
 fn run(options: &Options) -> Result<()> {
     let mut progress = Progress::new(options)?;
-    if let Some(path) = &options.failed_install_dir {
-        let temp = env::temp_dir();
-        let now = SystemTime::now();
-        if let Some(path) = path {
-            cache::install::prune(path, &temp, options, now, &mut progress)?;
-        } else {
-            cache::install::scan(&temp, options, now, &mut progress)?;
-        }
+    if options.scan_temp {
+        cache::temp::scan(&env::temp_dir(), &mut progress)?;
         return Ok(());
     }
     let dirs = cargo::output_dirs(options)?;

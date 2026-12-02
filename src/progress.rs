@@ -45,20 +45,14 @@ pub struct Progress {
 impl Progress {
     /// Creates the display and the hidden ETA tracker.
     pub fn new(options: &Options) -> Result<Self, TemplateError> {
-        let scan_installs = matches!(options.failed_install_dir, Some(None));
-        let (scan_message, items) = if scan_installs {
-            (
-                "Scanning for temporary Cargo install directories",
-                "directories",
-            )
-        } else if options.failed_install_dir.is_some() {
-            ("Scanning temporary Cargo install directory", "directory")
+        let (scan_message, items) = if options.scan_temp {
+            ("Scanning temporary Cargo build output", "directories")
         } else if options.artifacts {
             ("Scanning incremental caches and build artifacts", "items")
         } else {
             ("Scanning incremental caches", "sessions")
         };
-        let preview_label = if scan_installs {
+        let preview_label = if options.scan_temp {
             Some("found")
         } else {
             options.dry_run.then_some("eligible")

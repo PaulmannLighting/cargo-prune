@@ -27,8 +27,8 @@ By default, sessions with no files or directories modified in the last 30 days a
 | --- | --- |
 | `-n`, `--dry-run` | Preview eligible removals and their sizes without deleting anything. |
 | `--older-than DURATION` | Set the minimum age with a duration such as `1d`, `2h`, `90m`, `1h30m`, or `4.2s`. Bare integers mean days. The default is `30d`. |
-| `--artifacts` | Also remove stale binaries, libraries, examples, dependency artifacts, and build-script output. |
-| `--failed-install-dir [PATH]` | Clean the temporary build directory reported by a failed `cargo install`. Omit the path to list candidates in the system temporary directory. |
+| `--artifacts` | Also prune stale binaries, libraries, examples, dependency artifacts, build-script output, and package archives. |
+| `--scan-temp` | Inventory recognized Cargo output under the system temporary directory. |
 | `--keep-last COUNT` | Preserve up to this many completed sessions per crate cache. The default is 0. |
 | `--profile NAME` | Limit pruning to one profile. `dev` and `test` select `debug`, and `bench` selects `release`. |
 | `--target NAME` | Select a target directory name, or `host` for builds that omit Cargo's `--target`. |
@@ -40,21 +40,21 @@ Cargo metadata resolves configured build and target directories. Older Cargo ver
 
 With `--artifacts`, Cargo's target and intermediate build directories are both scanned for build outputs in the selected profiles and targets. An explicit `--build-dir` limits the scan to that directory. The age threshold uses each file's modification time or the newest modification time within a build output directory or debug-symbol bundle. Cargo profiles with active locks are skipped. Subsequent builds can regenerate removed artifacts.
 
+Without a profile or target filter, `--artifacts` also removes stale `.crate` archives from Cargo's `package/` output. Cargo's reusable `package/tmp-crate/` archives are emptied under lock so future runs can reuse the files. Locked archives are skipped.
+
 The output displays logical cache file sizes using units such as `B`, `KiB`, `MiB`, and `GiB`. Actual disk space recovered can differ, for example when another file still hard-links to the same data. Sessions locked by a running compiler are skipped.
 
 On an interactive terminal, a spinner runs while scanning. The progress bar on stderr counts processed sessions and, with `--artifacts`, build artifacts in the same total. The count includes discovered items that are kept or skipped. During pruning, the bar shows bytes removed out of the estimated total and updates that estimate and the ETA as items are rechecked. During dry runs, the bar shows the running size of eligible items and estimates the remaining time from the item processing rate. Summaries and individual listings go to stdout.
 
-## Failed installs
+## Temporary build output
 
-Run the scan without a path to list possible leftovers in the system temporary directory. The scan works outside a workspace on Linux and Windows, skips locked or inaccessible directories, and lists candidates with their sizes. Cargo keeps the same directory layout during an install and after a failure, so the scan only lists paths for review.
+Use the same temporary-directory environment as Cargo. `--scan-temp` lists recognized output directories. Pass one of those directories to `--build-dir` to preview cleanup, then omit `--dry-run` to prune it.
 
 ```sh
-cargo prune --failed-install-dir --older-than 0
-cargo prune --failed-install-dir /tmp/cargo-installA1b2C3 --older-than 0 --dry-run
+cargo prune --scan-temp
+cargo prune --build-dir /path/to/confirmed/build/output --artifacts --dry-run
 ```
 
-For cleanup, pass the exact path Cargo reported after the failed install and any retries using it have exited. On Windows, quote the path, for example `"$env:TEMP\cargo-installA1b2C3"` in PowerShell. Run both commands with the same temporary-directory environment as the install.
+On Linux, set `TMPDIR` for the inventory if you need to look somewhere other than the current temporary directory. For example, `TMPDIR=/tmp cargo prune --scan-temp` scans `/tmp` after you redirect Cargo to another location.
 
-Cargo-prune checks for a Cargo-named directory with existing build lock files directly under the temporary directory. It skips the whole install directory if a lock is busy or the tree contains symbolic links or Windows reparse points. Cargo's locks cover compilation, so use this mode only for a directory reported by a completed failure. The same 30-day age threshold applies to the newest modification in the tree. Use `--older-than 0` to preview or remove a recent failure, and omit `--dry-run` to remove it.
-
-On an interactive terminal, the same progress display shows the scan and the size of the temporary directory being removed.
+The inventory checks immediate children of the temporary directory and their `target/` subdirectories for Cargo's rustc cache, build locks, or a cache tag with package archives. It reports logical file sizes in descending order when it can read the entire tree. The progress bar shows the count of output directories found and the total size measured so far. Cleanup applies the same age and lock checks to recognized build artifacts and incremental sessions in the selected directory.

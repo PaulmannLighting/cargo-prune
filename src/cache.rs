@@ -15,7 +15,7 @@ use crate::cli::Options;
 use crate::progress::{Estimate, Progress};
 
 pub mod artifacts;
-pub mod install;
+pub mod temp;
 
 const INCREMENTAL: &str = "incremental";
 const HOST: &str = "host";
@@ -439,6 +439,11 @@ fn is_old(modified: SystemTime, now: SystemTime, options: &Options) -> bool {
 /// Reads metadata without following symlinks.
 fn metadata(path: &Path) -> io::Result<Option<Metadata>> {
     optional(at(path, fs::symlink_metadata(path)))
+}
+
+/// Checks for a directory without following symbolic links or Windows reparse points.
+fn is_dir(path: &Path) -> io::Result<bool> {
+    Ok(metadata(path)?.is_some_and(|info| info.is_dir() && !is_reparse_point(&info)))
 }
 
 /// Detects Windows reparse points, including directory junctions.

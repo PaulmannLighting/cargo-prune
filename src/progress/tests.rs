@@ -171,8 +171,8 @@ impl Fixture {
         })
     }
 
-    /// Runs a prune operation with the recording terminal attached.
-    fn record<T, F>(&self, options: &Options, lock: Option<&Path>, prune: F) -> (T, Vec<Frame>)
+    /// Runs an operation against a recording terminal.
+    fn record<T, F>(&self, options: &Options, lock: Option<&Path>, operation: F) -> (T, Vec<Frame>)
     where
         F: FnOnce(&mut super::Progress) -> T,
     {
@@ -196,7 +196,7 @@ impl Fixture {
                 recording: Arc::clone(&recording),
                 work: progress.work.clone(),
             })));
-        let report = prune(&mut progress);
+        let report = operation(&mut progress);
         let mut recording = recording.lock().unwrap();
         assert_eq!(
             recording.locked,
@@ -208,52 +208,17 @@ impl Fixture {
 }
 
 #[test]
-fn tracks_failed_install_bytes_in_preview_and_removal() {
+fn tracks_temp_output_directories_and_bytes_in_progress() {
     let fixture = Fixture::new();
-    let install = fixture.0.join("cargo-installA1b2C3");
-    fixture.artifact("cargo-installA1b2C3/release/.cargo-lock", 0);
-    fixture.artifact("cargo-installA1b2C3/release/example", SMALL_FILE_BYTES);
-    let scan_options = Options::try_parse_from(["--failed-install-dir", "--older-than=0"]).unwrap();
-    let ((), scan) = fixture.record(&scan_options, None, |progress| {
-        cache::install::scan(&fixture.0, &scan_options, SystemTime::now(), progress).unwrap();
+    let marker = fixture.artifact("cargo-output/.rustc_info.json", SMALL_FILE_BYTES);
+    fixture.artifact("other/output", SMALL_FILE_BYTES);
+    let options = Options::try_parse_from(["--scan-temp"]).unwrap();
+    let ((), frames) = fixture.record(&options, None, |progress| {
+        cache::temp::scan(&fixture.0, progress).unwrap();
     });
-    assert!(
-        scan[0]
-            .text
-            .contains("Scanning for temporary Cargo install directories")
-    );
-    frame(&scan, "0/1 directories", "0 found (0 B)");
-    frame(&scan, "1/1 directories | ETA 0s", "1 found (5 B)");
-    assert!(install.is_dir());
-    let args = [
-        "--failed-install-dir",
-        install.to_str().unwrap(),
-        "--older-than=0",
-    ];
-    let preview_args = [&args[..], &["--dry-run"]].concat();
-    let record = |args: &[&str]| {
-        let options = Options::try_parse_from(args).unwrap();
-        let ((), frames) = fixture.record(&options, None, |progress| {
-            cache::install::prune(&install, &fixture.0, &options, SystemTime::now(), progress)
-                .unwrap();
-        });
-        frames
-    };
-
-    let preview = record(&preview_args);
-    assert!(
-        preview[0]
-            .text
-            .contains("Scanning temporary Cargo install directory")
-    );
-    frame(&preview, "0/1 directory", "0 eligible (0 B)");
-    frame(&preview, "1/1 directory | ETA 0s", "1 eligible (5 B)");
-    assert!(install.is_dir());
-
-    let removed = record(&args);
-    frame(&removed, "0/1 directory", "0 removed (0 B/5 B)");
-    frame(&removed, "1/1 directory | ETA 0s", "1 removed (5 B/5 B)");
-    assert!(!install.exists());
+    frame(&frames, "0/2 directories", "0 found (0 B)");
+    frame(&frames, "2/2 directories | ETA 0s", "1 found (5 B)");
+    assert!(marker.is_file());
 }
 
 impl Drop for Fixture {
