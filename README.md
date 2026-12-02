@@ -46,6 +46,26 @@ The output displays logical cache file sizes using units such as `B`, `KiB`, `Mi
 
 On an interactive terminal, a spinner runs while scanning. The progress bar on stderr counts processed sessions and, with `--artifacts`, build artifacts in the same total. The count includes discovered items that are kept or skipped. During pruning, the bar shows bytes removed out of the estimated total and updates that estimate and the ETA as items are rechecked. During dry runs, the bar shows the running size of eligible items and estimates the remaining time from the item processing rate. Summaries and individual listings go to stdout.
 
+## Incremental cache layout
+
+The paths below are relative to the build directory resolved by Cargo metadata or selected with `--build-dir`.
+
+```text
+<profile>/incremental/<crate-cache>/                   # Build without --target
+<target>/<profile>/incremental/<crate-cache>/          # Build with --target
+```
+
+A crate cache directory is named `<crate-name>-<hash>`. Inside it, rustc uses the same timestamp and nonce in the session directory name and its sibling lock file.
+
+```text
+<crate-name>-<hash>/
+  s-<timestamp>-<nonce>-working/       # Session in progress
+  s-<timestamp>-<nonce>-<hash>/        # Completed session
+  s-<timestamp>-<nonce>.lock          # Lock for either form
+```
+
+A successful compilation renames the working directory to the completed form. `cargo prune` skips sessions whose lock is held and applies `--keep-last` to completed sessions within each crate cache.
+
 ## Temporary build output
 
 Use the same temporary-directory environment as Cargo. `--scan-temp` lists recognized output directories. Pass one of those directories to `--build-dir` to preview cleanup, then omit `--dry-run` to prune it.
